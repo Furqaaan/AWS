@@ -100,8 +100,124 @@ the parallelism key:
 - Messages in **different** groups are processed **concurrently** — separate consumers
   can work them simultaneously.
 
-So the group ID *is* your throughput dial. Choose it as the narrowest thing that must
-stay ordered:
+#### Do not confuse it with the message's own ID
+
+These are two different fields answering two different questions. Getting this wrong is
+the most common FIFO mistake:
+
+| Field | Answers | Typical value |
+|---|---|---|
+| `--message-group-id` | "What must wait for what?" | A **foreign key** — `customer_id`, `order_id`, `account_id` |
+| `--message-deduplication-id` | "Is this the same message sent twice?" | The row's **primary key** — `job-1001` |
+
+If you set the group ID to each message's own primary key, every message lands in its
+own group, nothing ever waits for anything, and FIFO buys you nothing but deduplication.
+
+**Rule of thumb:** the group ID is the column you would `PARTITION BY`. It is almost
+never the row's own PK.
+
+#### Worked example — three jobs with PKs 1001, 1002, 1003
+
+The right answer depends entirely on whether those jobs must run in order.
+
+**Case A — jobs are independent.** Any order is fine, run them in parallel.
+
+```bash
+awslocal sqs send-message --queue-url <FIFO_QUEUE_URL> \
+  --message-body '{"jobId":1001}' \
+  --message-group-id job-1001 --message-deduplication-id job-1001
+awslocal sqs send-message --queue-url <FIFO_QUEUE_URL> \
+  --message-body '{"jobId":1002}' \
+  --message-group-id job-1002 --message-deduplication-id job-1002
+awslocal sqs send-message --queue-url <FIFO_QUEUE_URL> \
+  --message-body '{"jobId":1003}' \
+  --message-group-id job-1003 --message-deduplication-id job-1003
+```
+Three groups → three parallel consumers. Valid, but if this is your situation, ask why
+you are on a FIFO queue at all — a Standard queue is cheaper and faster.
+
+**Case B — jobs are pipeline steps.** 1001 must finish before 1002 starts.
+
+```bash
+awslocal sqs send-message --queue-url <FIFO_QUEUE_URL> \
+  --message-body '{"jobId":1001}' \
+  --message-group-id job-pipeline --message-deduplication-id job-1001
+awslocal sqs send-message --queue-url <FIFO_QUEUE_URL> \
+  --message-body '{"jobId":1002}' \
+  --message-group-id job-pipeline --message-deduplication-id job-1002
+awslocal sqs send-message --queue-url <FIFO_QUEUE_URL> \
+  --message-body '{"jobId":1003}' \
+  --message-group-id job-pipeline --message-deduplication-id job-1003
+```
+One group → strict order, one message in flight at a time. The PKs still differentiate
+the messages, via the dedup ID.
+
+**Case C — jobs belong to entities.** The usual real-world shape: group by the owner,
+not by the job's own PK.
+
+```bash
+# jobs 1001 and 1003 belong to customer 55; job 1002 belongs to customer 88
+awslocal sqs send-message --queue-url <FIFO_QUEUE_URL> \
+  --message-body '{"jobId":1001,"customerId":55}' \
+  --message-group-id customer-55 --message-deduplication-id job-1001
+awslocal sqs send-message --queue-url <FIFO_QUEUE_URL> \
+  --message-body '{"jobId":1002,"customerId":88}' \
+  --message-group-id customer-88 --message-deduplication-id job-1002
+awslocal sqs send-message --queue-url <FIFO_QUEUE_URL> \
+  --message-body '{"jobId":1003,"customerId":55}' \
+  --message-group-id customer-55 --message-deduplication-id job-1003
+```
+Guaranteed: job 1001 is **delivered** before job 1003 (same group, sent in that order),
+and 1003 is not delivered while 1001 is still in flight.
+Not guaranteed: where job 1002 lands relative to them — different group, runs in parallel.
+Not guaranteed: that 1001 *succeeds* before 1003 runs. See below.
+
+#### What the ordering guarantee actually says
+
+The precise wording matters, because the loose version ("1001 is processed before 1003")
+is not what SQS promises:
+
+> Within one `MessageGroupId`, SQS **delivers** messages in the order they were **sent**,
+> and does not deliver the next one until the current one is deleted or its visibility
+> timeout expires.
+
+Two consequences people get wrong:
+
+**It is about delivery, not success.** SQS has no idea whether your consumer succeeded.
+Its only notion of "done with this message" is `delete-message` — or giving up on it. If
+1001 keeps failing and exhausts `maxReceiveCount`, it moves to the DLQ, the group
+unlocks, and 1003 is delivered and processed normally:
+
+```
+1001 delivered → consumer throws → redelivered → throws → …
+     → hits maxReceiveCount → moved to DLQ
+     → group UNLOCKS
+     → 1003 delivered and processed
+
+net result: 1003 done, 1001 never was — ordering "held", the pipeline still broke
+```
+
+If a gap like that is unacceptable, the consumer has to detect it — carry an expected
+sequence or version in the body and stall or alert when one is missing.
+
+**It is about send order, not payload values.** SQS never looks inside the body. A job
+with a lower PK sent later goes to the *tail* of its group, not the front:
+
+```
+t=0s   send job-1001  → SequenceNumber 1
+t=1s   send job-1002  → SequenceNumber 2
+t=2s   send job-1003  → SequenceNumber 3
+t=60s  send job-1000  → SequenceNumber 4   ← last, not first
+
+delivery order: 1001, 1002, 1003, 1000
+```
+
+`SequenceNumber` is assigned once at enqueue and never changes. Nothing reorders a
+message already in the queue — not a lower ID, not a dedup ID, not priority (SQS has no
+priority; use separate queues for that). Redriving a message out of the DLQ is a *new*
+send, so it also lands at the tail with a fresh sequence number.
+
+#### Choosing the granularity
 
 ```bash
 # BAD — one group for everything. Whole queue is serialized to 1 message at a time.
@@ -117,24 +233,9 @@ stay ordered:
 --message-group-id device-sensor-42
 ```
 
-Worked example — two groups interleaved:
-
-```bash
-# Send in this order:
-awslocal sqs send-message --queue-url <FIFO_QUEUE_URL> \
-  --message-body '{"op":"debit","amt":50}'  --message-group-id account-A --message-deduplication-id a1
-awslocal sqs send-message --queue-url <FIFO_QUEUE_URL> \
-  --message-body '{"op":"create"}'          --message-group-id account-B --message-deduplication-id b1
-awslocal sqs send-message --queue-url <FIFO_QUEUE_URL> \
-  --message-body '{"op":"credit","amt":10}' --message-group-id account-A --message-deduplication-id a2
-```
-
-Guaranteed: `debit` before `credit` (both group `account-A`).
-Not guaranteed: anything about where `account-B`'s `create` lands relative to those two.
-Also: if `account-A`'s `debit` is stuck in flight, `credit` waits — but `account-B` keeps flowing.
-
 **Head-of-line blocking warning:** a poison message blocks its *entire group* until it
-times out or hits the DLQ. Narrow groups limit the blast radius.
+times out or hits the DLQ. Narrow groups limit the blast radius — another reason to pick
+the smallest unit that must stay ordered.
 
 ### MessageDeduplicationId (FIFO only)
 
